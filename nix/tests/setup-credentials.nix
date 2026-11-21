@@ -110,10 +110,10 @@ pkgs.testers.runNixOSTest {
     )
 
 
-    # And it is genuinely read at runtime: the failure names the account,
-    # which it could only have learned from the file.
-    assert "nobody@invalid.example" in out, (
-        f"the username file was not read: {out}"
-    )
+    # A username that comes from a file stays out of the journal as well.
+    # It was still read and typed: the client echoes the name it was given,
+    # and that echo is what got redacted.
+    assert "nobody@invalid.example" not in out, "the username leaked into the journal"
+    assert "[redacted]" in out, f"the username file was not read: {out}"
   '';
 }

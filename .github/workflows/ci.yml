@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # nix flake check builds six NixOS VM tests. GitHub's standard hosted Linux runners do
+    # nix flake check builds eight NixOS VM tests. GitHub's standard hosted Linux runners do
     # not officially support nested virtualization: /dev/kvm is undocumented
     # and inconsistent there. The pinned nixpkgs' own qemu-common.nix passes
     # "-machine accel=kvm:tcg" (virtualisation.qemu.forceAccel is not set by

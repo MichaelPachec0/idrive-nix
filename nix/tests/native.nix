@@ -43,6 +43,9 @@ pkgs.testers.runNixOSTest {
     machine.fail("journalctl -u idrive.service | grep -qE 'idrivecron.lock|flock\\(\\)'")
     machine.sleep(15)
     machine.succeed("systemctl is-active idrive.service")
+    # Active is not enough with Restart=always: a daemon that keeps exiting
+    # is active most of the time too.
+    machine.succeed("[ \"$(systemctl show idrive.service --property=NRestarts --value)\" = 0 ]")
 
     # A clock jump, as after a suspend, makes the scheduler exit 0 and expect
     # a distro service template to restart it. It has to come back anyway.

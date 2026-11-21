@@ -17,6 +17,7 @@ the process table or the environment.
 import argparse
 import fcntl
 import glob
+import hashlib
 import os
 import pty
 import pwd
@@ -40,8 +41,47 @@ TRANSIENT = re.compile(
 )
 
 
+# Credentials that were sent and did not work. They are not sent again until
+# they change: every boot, switch and service start would otherwise repeat a
+# rejected login. Holds a salt and a salted hash, never the secrets.
+FAILED_MARKER = ".setup-failed"
+
+# A client that hangs gets this many tries from the retry timer. With the
+# network down it waits rather than failing, but so would a prompt this
+# cannot answer, and that should not be retried forever.
+HANG_RETRIES = 6
+
+
 class SetupFailed(Exception):
     pass
+
+
+class SetupHung(SetupFailed):
+    pass
+
+
+def credentials_hash(salt, values):
+    digest = hashlib.sha256(salt)
+    for value in values:
+        digest.update(b"\0" + (value or "").encode("utf-8"))
+    return digest.hexdigest()
+
+
+def already_failed(path, values):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            salt, recorded = handle.read().split()
+        return credentials_hash(bytes.fromhex(salt), values) == recorded
+    except (OSError, ValueError):
+        return False
+
+
+def record_failed(path, values):
+    salt = os.urandom(16)
+    descriptor = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write("%s %s\n" % (salt.hex(), credentials_hash(salt, values)))
+    os.replace(path + ".new", path)
 
 
 def log(message):
@@ -180,9 +220,9 @@ def drive(args, prompts, secrets):
         while True:
             now = time.monotonic()
             if now - started > args.timeout:
-                raise SetupFailed("the client did not finish in time")
+                raise SetupHung("the client did not finish in time")
             if now - last_output > args.idle_timeout:
-                raise SetupFailed("the client stopped at something this cannot answer")
+                raise SetupHung("the client stopped at something this cannot answer")
 
             ready, _, _ = select.select([fd], [], [], 0.2)
             data = b""
@@ -225,10 +265,12 @@ def drive(args, prompts, secrets):
                 section = ""
                 last_output = time.monotonic()
                 break
-    except SetupFailed:
+    except SetupFailed as failure:
         stop()
         log("client output so far:")
         print(clean(transcript), file=sys.stderr, flush=True)
+        failure.sent_password = "password" in answered
+        failure.transcript = clean(transcript)
         raise
 
     # Drain whatever the client wrote just before it exited.
@@ -241,7 +283,7 @@ def drive(args, prompts, secrets):
     except OSError:
         pass
 
-    return status, clean(transcript), "reconfigure" in answered
+    return status, clean(transcript), "reconfigure" in answered, "password" in answered
 
 
 def main():
@@ -257,8 +299,19 @@ def main():
     args = parser.parse_args()
 
     marker = os.path.join(args.state, RETRY_MARKER)
+    failed = os.path.join(args.state, FAILED_MARKER)
+    hangs = 0
     if os.path.exists(marker):
+        try:
+            with open(marker, encoding="utf-8") as handle:
+                hangs = int(handle.read().strip() or 0)
+        except (OSError, ValueError):
+            hangs = 0
         os.remove(marker)
+
+    def retry_later(count=0):
+        with open(marker, "w", encoding="utf-8") as handle:
+            handle.write("%d\n" % count)
 
     try:
         username = args.username
@@ -276,8 +329,45 @@ def main():
                     "does not accept"
                 )
 
+        tried = [username, password, key]
+        # Not for a profile that has been linked since, by hand: the client
+        # then only asks whether to reconfigure, and no password is typed.
+        # A rejected key leaves the login files behind without the key, so
+        # the key is part of "linked" whenever one is configured.
+        refused_before = already_failed(failed, tried)
+        if refused_before and not is_linked(args.state, bool(key)):
+            raise SetupFailed(
+                "these credentials were sent before and setup did not "
+                "complete, so they are not sent again. Change the secret "
+                "files, link the account by hand, or remove %s to try the "
+                "same ones" % failed
+            )
+
+        # A username from a file is kept out of the store, so out of the log
+        # as well.
         secrets = [password] + ([key] if key else [])
-        status, transcript, declined = drive(args, plan(username, password, key), secrets)
+        if args.username_file:
+            secrets.append(username)
+        try:
+            status, transcript, declined, sent_password = drive(
+                args, plan(username, password, key), secrets
+            )
+        except SetupHung as failure:
+            if TRANSIENT.search(failure.transcript):
+                retry_later()
+                log("this looks like a network failure, so setup will retry")
+            elif hangs < HANG_RETRIES:
+                retry_later(hangs + 1)
+                log("the client hung, so setup will retry (%d of %d)" % (hangs + 1, HANG_RETRIES))
+            elif failure.sent_password:
+                # Out of tries. Without this the count would start again at
+                # every boot.
+                record_failed(failed, tried)
+            raise
+        except SetupFailed as failure:
+            if failure.sent_password and not TRANSIENT.search(failure.transcript):
+                record_failed(failed, tried)
+            raise
 
         if "_helpers__servicepath" in transcript:
             log("client output:")
@@ -293,22 +383,36 @@ def main():
         if "Invalid encryption key" in transcript:
             log("client output:")
             print(transcript, file=sys.stderr, flush=True)
+            record_failed(failed, tried)
             raise SetupFailed("IDrive rejected the encryption key")
 
         # Declining to reconfigure has no documented exit status, so only
         # the files can decide that case. Nothing is typed in that case
         # either, so a key cannot be expected to have been stored.
-        want_key = bool(key) and not declined
+        # A configured key has to be in the profile either way. One that is
+        # not is what a rejected key leaves behind, and passing that would
+        # mark setup done on an account with no key.
+        want_key = bool(key)
+        if declined and want_key and is_linked(args.state) and not is_linked(args.state, True):
+            raise SetupFailed(
+                "the profile in %s is linked but holds no encryption key, "
+                "which is what a rejected key leaves behind. Remove "
+                "user_profile and cache there to set up again, or link the "
+                "account by hand" % args.state
+            )
         if (status == 0 or declined) and is_linked(args.state, want_key):
             log("account linked")
+            if os.path.exists(failed):
+                os.remove(failed)
             return 0
 
         log("client output:")
         print(transcript, file=sys.stderr, flush=True)
         if TRANSIENT.search(transcript):
-            with open(marker, "w", encoding="utf-8"):
-                pass
+            retry_later()
             log("this looks like a network failure, so setup will retry")
+        elif sent_password:
+            record_failed(failed, tried)
         raise SetupFailed(
             "the client exited with status %s and the account is %s"
             % (status, "linked" if is_linked(args.state, want_key) else "not linked")
