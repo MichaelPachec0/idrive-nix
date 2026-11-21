@@ -587,6 +587,71 @@ existing install.
 `idrive-client` (the default, `idrive.packages.<system>.idrive-client`) is
 the newest version pinned in `nix/sources.json`.
 
+### The vendor only serves the newest installer
+
+Each pin in `nix/sources.json` is a download URL and the hash of what it
+returned on the day it was pinned. The vendor's URL does not keep serving
+that file: whatever `?ctag=` it carries, it returns the newest release. Once
+a new version is out, every older pin fails to download with a hash mismatch.
+A machine that already has the installer in its Nix store keeps building;
+a fresh machine, or one that has collected garbage since, does not.
+
+`nix/update.sh` adds a pin for the current release. That is the fix when you
+want the new version. To keep building a version the vendor has stopped
+serving, there are two ways.
+
+**Keep your own copy of the installer and give it to Nix.** Save it while it
+can still be fetched:
+
+```
+cp "$(nix build --no-link --print-out-paths .#idrive-client.src)" idriveforlinux-3.17.1.bin
+```
+
+On a machine that cannot fetch it, add that copy to the store under the name
+and hash the pin expects. The name is the last part of the pinned URL,
+`?ctag=` included:
+
+```
+nix-prefetch-url --type sha256 \
+  --name 'idriveforlinux.bin?ctag=11192026' \
+  file://$PWD/idriveforlinux-3.17.1.bin
+```
+
+It prints the store path and the hash; the build then finds the file and
+does not go to the network. This lasts until the store path is garbage
+collected. To not depend on that, build from the file directly:
+
+```nix
+services.idrive.package = pkgs.idrive-client.override {
+  version = "3.17.1";
+  installer = /path/to/idriveforlinux-3.17.1.bin;
+};
+```
+
+The file is copied into the store as it is, with no hash check, so check it
+yourself against the pin first (`nix hash file --sri --type sha256 <file>`).
+A path like this one needs `--impure` in a flake unless the file is inside
+the flake's own tree.
+
+**Host the installers yourself and point the pins there.** Put each
+installer at a URL that will keep returning the same bytes (a file server of
+your own, an object store bucket, release assets of a repository you
+control), one file per version, and change that version's `url` in
+`nix/sources.json` to it. Leave `hash` as it is: it is the hash of the file,
+wherever the file is served from, and a wrong upload fails the build
+rather than being used.
+
+```json
+"3.17.1": {
+  "url": "https://files.example.org/idrive/idriveforlinux-3.17.1.bin",
+  "hash": "sha256-UnLzpvBGd515XBJUHZ5hMBEWjlyxNgOT/Uu+yrKQV0Y="
+}
+```
+
+After `nix/update.sh` has pinned a new release, upload that installer and
+change its `url` the same way, before the vendor replaces it again. Check
+the vendor's terms before making the files reachable by anyone but you.
+
 3.8.0 and older are not supported. In testing against a real account 3.8.0
 could log in and back up, but every restore failed with `PROTOCOL VERSION
 MISMATCH`, even for a file it had just uploaded. 3.9.0 is the oldest version
