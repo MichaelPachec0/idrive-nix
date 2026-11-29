@@ -63,7 +63,14 @@ pkgs.testers.runNixOSTest {
     # reported as a failed condition, not as an error, so check the
     # condition result rather than the start command's exit status.
     machine.succeed("loginctl enable-linger bob")
-    machine.wait_until_succeeds(f"test -d /run/user/{bob_uid}")
+    # Wait for bob's user manager, not for his runtime directory. The
+    # directory is made by user-runtime-dir@.service, which finishes before
+    # user@.service has started the manager and its bus socket. In that gap
+    # systemctl --user fails with "Failed to connect to user scope bus", the
+    # `|| true` below hides it, and the condition check then fails for a
+    # reason that has nothing to do with ConditionUser.
+    machine.wait_for_unit(f"user@{bob_uid}.service")
+    machine.wait_until_succeeds(f"test -S /run/user/{bob_uid}/bus")
     machine.succeed(user_systemctl(bob_uid, "start idrive.service") + " || true")
     machine.succeed(
         user_systemctl(bob_uid, "show idrive.service -p ConditionResult --value")
