@@ -31,7 +31,9 @@ The client is proprietary software, so any consumer of this flake must set
           nixpkgs.config.allowUnfree = true;
           services.idrive = {
             enable = true;
+            acceptTerms = true;
             backupPaths = [ "/srv/data" ];
+            scheduledBackup.enable = true;
           };
         }
       ];
@@ -40,11 +42,29 @@ The client is proprietary software, so any consumer of this flake must set
 }
 ```
 
+`scheduledBackup` is what makes `backupPaths` the backup set and runs it from a
+timer. Without it the module only runs the client, and both the set and the
+schedule have to be made inside it (`idrive --edit-job-sets backup`,
+`idrive --scheduler`): until then nothing is backed up, and the unit still looks
+healthy. An account has to be linked either way, see below.
+
 This runs the client natively under systemd (`services.idrive.backend`
 defaults to `"native"`). See "Container backend" below for the alternative.
 
+### Accepting the terms
+
+`services.idrive.acceptTerms` defaults to `false`. Until you have read
+[IDrive's terms and conditions](https://www.idrive.com/terms-and-conditions)
+and set it to `true`, the module does no work on either backend or for
+`userServices`: it creates no services, launchers, containers or users, and
+evaluation prints a warning saying so. The other examples in this README
+leave the option out for brevity, but it is needed in all of them.
+
 The package alone is also available directly as `idrive.packages.<system>.idrive-client`,
-without the module, if you just want the `idrive` binary on `PATH`.
+without the module. On its own it is of little use: the client writes into
+its own install directory, which there is the read-only store, so linking an
+account fails. The module's `idrive` command is a launcher that gives it a
+writable copy under `stateDir` first.
 
 ## First-run login
 
@@ -81,22 +101,27 @@ Login state and settings are stored under `services.idrive.stateDir`
 For more `idrive` command-line options, see the
 [IDrive documentation](https://www.idrive.com/readme).
 
-### The service sits inactive until an account is linked
+### After linking an account by hand
 
-`idrive --cron` (what the systemd unit runs) exits 0 immediately on an
-unconfigured system: this is a precondition check inside the client itself,
-not a fault in the unit. That means a fresh deployment starts the service,
-watches it exit cleanly, and leaves it inactive. `Restart=on-failure` does
-not bring it back, because that clean exit is not a failure. After you
-finish `idrive --account-setting`, run:
+With `scheduledBackup` there is nothing to restart: the next timer run backs
+up. To run one now:
+
+```
+sudo systemctl start idrive-backup
+```
+
+Start backups that way and not with `sudo idrive --backup`: the unit is what
+keeps the client's file scanner running for the length of the backup, and
+without it the client can upload from an old file list and still report
+success.
+
+Without `scheduledBackup`, `idrive.service` runs whether or not an account is
+linked and has to be restarted to pick the new one up, or it sits there doing
+nothing:
 
 ```
 sudo systemctl restart idrive
 ```
-
-If you skip this, the service will simply sit there doing nothing and you
-may reasonably conclude something is broken. It is not; it is just waiting
-for a restart after setup.
 
 ## Container backend
 
@@ -122,31 +147,26 @@ image exactly. `container.runtime` selects `podman` (default) or `docker`;
 
 ### Container first-run login takes two different commands, depending on state
 
-The container backend has the same "inactive until linked" behavior as
-native, with one extra wrinkle: the client's own precondition check makes
-the *default* auto-started container exit and get removed within well under
-a second when no account is linked yet. That changes which login command
-actually works, depending on whether an account already exists:
+Which login command works depends on whether an account already exists:
 
 **If an account is already linked** (for example, after migrating state
 from a previous native or Docker Hub install) and the container is staying
 up, you can exec into the running container:
 
 ```
-podman exec -it idrive idrive --account-setting
+sudo podman exec -it idrive idrive --account-setting
 ```
 
 (substitute `docker` for `podman` if `services.idrive.container.runtime =
 "docker"`). The container name is `idrive`, matching the
 `virtualisation.oci-containers.containers.idrive` attribute name.
 
-**For genuine first-time setup**, with no account linked yet, the
-auto-started container will not stay up long enough for `exec` to reach it.
-Run the image manually and interactively instead, using the same state
-directory the module configures:
+**For first-time setup** the running container can be used the same way. If
+you would rather not link an account inside the managed container, stop it
+and run the image by hand against the same state directory:
 
 ```
-podman run --rm -it -v /var/lib/idrive:/opt/IDriveForLinux/idriveIt <image> idrive --account-setting
+sudo podman run --rm -it -v /var/lib/idrive:/opt/IDriveForLinux/idriveIt <image> idrive --account-setting
 ```
 
 Replace `/var/lib/idrive` with your `services.idrive.stateDir` if you
@@ -172,6 +192,12 @@ who owns them, which is what you want for a server or a machine backed up
 as a unit. Reading other users' files is the hard part; see the permission
 model section below.
 
+**Scheduled backups need root or `scheduledBackup`.** The client's scheduler
+exits at once for any user but root, so a non-root service without
+`scheduledBackup.enable` starts cleanly, reports success, and no schedule ever
+runs. Evaluation warns about this. `userServices` has no timer yet, so the same
+applies to it.
+
 **One account per user.** `services.idrive.userServices = [ "alice" ]`, a
 systemd user service per listed user. Each gets their own iDrive account,
 profile, schedule and state directory under `~/.local/state/idrive`.
@@ -184,8 +210,8 @@ services.idrive = {
 ```
 
 The per-user shape needs no privilege at all: each user's own uid already
-owns everything they back up, so none of `readAllFiles`,
-`supplementaryGroups`, or ACLs applies, and restoring into their own home
+owns everything they back up, so neither `readAllFiles` nor
+`supplementaryGroups` applies, and restoring into their own home
 needs no `writablePaths` entry. If your situation is "a few people, each
 backing up their own files", this is the simpler and safer shape.
 
@@ -272,12 +298,10 @@ Treat that file as unrecoverable. IDrive cannot decrypt data encrypted with
 a private key it never held, so losing the file loses the backups. It is
 the one secret here that cannot be reissued by resetting something.
 
-Be clear about what that buys: it keeps the account name out of the store,
-not out of the journal. The client prints the name in its own messages
-(`Failed to authenticate user "..."`), so a failed setup still shows it.
-Treat it as an identifier worth not publishing rather than as a secret in
-the sense the password is. The password itself is redacted from anything
-this module logs, and never reaches the process table or the environment.
+`usernameFile` keeps the account name out of the store, and setup redacts it
+from the client output it logs. The client still writes the name into its own
+files under `stateDir`, so treat it as an identifier worth not publishing
+rather than as a secret in the sense the password is.
 
 The password is read from that file and handed to the client on standard
 input, so it never appears in the process table, in the unit's environment,
@@ -285,35 +309,47 @@ or in the journal.
 
 ### What this actually does, and where it is fragile
 
-The client has no non-interactive login. `--login` opens a menu, and
-`--account-setting --auto-setup` only skips the redraws while still reading
-every answer from standard input. So the module answers the prompts in
-order.
+The client has no non-interactive login, and piping answers into it cannot
+work: its helper refuses a stdin that is not a terminal. So the module runs
+it on a pseudo-terminal and answers each prompt by its exact text.
 
-That order is a property of the client, not a documented interface. The
-leading answers are verified against the shipped binary; the password
-prompt only appears once IDrive accepts the username, so it cannot be
-exercised without a real account, and neither can CI. A future client
-version that reorders its prompts would break setup.
+Those prompts are a property of the client, not a documented interface. CI
+runs the real client as far as its password prompt. Everything after a
+successful login was read from the client's source and has only run against
+a fake client, because reaching it needs a real account.
 
-The failure is built to be loud rather than quiet:
+Setup stops rather than guessing:
 
-- Standard input is closed after the answers rather than padded with
-  guesses, so an unexpected prompt hits end of file instead of being fed
-  something wrong.
-- Setup verifies afterwards that a profile was actually created, rather
-  than trusting that the client printed something reassuring.
-- A failed setup writes no completion stamp, so the next start retries
-  instead of skipping forever.
-- `idrive.service` requires the setup unit, so the daemon does not start
-  against a profile that was never created. This matters because the
-  client exits cleanly when no account is linked, which otherwise looks
-  exactly like a healthy idle service.
+- A prompt it does not recognise ends the run. From outside that looks the
+  same as a client waiting on a dead network, so it is retried six times and
+  then treated as failed credentials.
+- Each prompt is answered once, so a run never tries a wrong password twice.
+  Credentials that were sent and did not work are recorded (as a salted hash)
+  and not sent again, by any boot, switch or start, until a secret file
+  changes or you remove `.setup-failed` from the state directory.
+- If the account already has backup locations, setup stops instead of
+  choosing, because a wrong choice orphans an existing backup set.
+- Two-factor accounts cannot be automated. SSO accounts neither, because that
+  login continues in a browser.
+- Success needs a zero exit status and the files only a completed login
+  writes, rather than anything the client printed.
+- After a network failure it retries every five minutes. A client that
+  hangs is retried six times, since that may be the network or a prompt.
+- `idrive.service`, where it runs, requires the setup unit, so the daemon
+  does not start against a profile that was never created.
 
-If setup fails, `systemctl status idrive-setup` and its journal say which
-of those happened. Rerunning is safe: it is skipped once the account is
-linked, and the client refuses to reconfigure an account that already
-exists.
+For the cases it stops at, run `sudo idrive --account-setting` once by hand
+(`sudo -u <user> idrive --account-setting` with a service user other than
+root).
+An account that is already linked is left alone.
+
+The secret files are only read until setup succeeds. Changing them afterwards
+does nothing yet: on a profile that is already linked, setup declines the
+client's offer to reconfigure and leaves it as it was, even with `.setup-done`
+removed. After a password change, relink by hand with
+`sudo idrive --account-setting`. A successful login stores an
+encoded, unsalted credential under the state directory, so treat that
+directory as being as sensitive as the secret itself.
 
 Account setup for the container backend is not covered by this; run it
 against the container as described above.
@@ -371,56 +407,105 @@ you narrow that to a dedicated account, read access becomes the thing you
 have to think about, because a backup agent silently skips what it cannot
 read: you get a backup that looks like it worked and is missing files.
 
-**`ReadOnlyPaths` does not grant access.** The unit lists `backupPaths`
+**`ReadOnlyPaths` does not grant access.** `idrive.service` lists `backupPaths`
 under systemd's `ReadOnlyPaths`, which only marks them read-only inside the
 unit's own mount namespace. Ordinary Unix permissions still decide what the
 service uid can open. Listing a path there does not make it readable.
 
-Three ways to actually grant read access, in increasing order of privilege:
+The client tests each path with Perl's `-r` before reading it. That test
+looks only at the mode bits against the owner and the file's own group. It
+ignores ACLs and capabilities, even when a real read would work. A path that
+fails it is skipped, and the job still says Success: a file gets one
+`[INFORMATION]` line in the log, and a directory gets nothing at all. So a
+`setfacl` grant, or `CAP_DAC_READ_SEARCH`, looks right and backs up nothing.
 
-**1. `supplementaryGroups`** - use when the data is already group-readable.
+Three setups that do work:
+
+**1. `supplementaryGroups`** - use when the data already belongs to a group
+the service can join.
 
 ```nix
 services.idrive = {
   user = "idrive";
   group = "idrive";
   supplementaryGroups = [ "media" ];
+  backupPaths = [ "/srv/media" ];
+  scheduledBackup.enable = true;
 };
 ```
 
-Grants exactly that group's access and nothing else. This is the tightest
-option, and the one to reach for first.
+The group has to be the file's own group with read set, so `chgrp` works and
+`setfacl` does not. This is the tightest option, but a new file with the wrong
+group is unreadable until someone fixes it. `scheduledBackup` turns that into a
+failed unit.
 
-**2. Default ACLs** - use when the data is not group-readable but the set of
-paths is known and stable. This is host state the module does not manage:
-
-```
-setfacl -R -m u:idrive:rX /srv/data
-setfacl -R -d -m u:idrive:rX /srv/data
-```
-
-The second line sets a *default* ACL so files created later inherit it.
-Without it, anything added after you run this is unreadable again.
-
-**3. `readAllFiles = true`** - use when the backup set is broad or
-unpredictable enough that neither of the above is practical.
+**2. `readAllFiles = true`** - non-root client that reads everything under
+`backupPaths`.
 
 ```nix
 services.idrive = {
   user = "idrive";
   group = "idrive";
   readAllFiles = true;
+  backupPaths = [ "/srv/data" ];
+  scheduledBackup.enable = true;
 };
 ```
 
-This grants the `CAP_DAC_READ_SEARCH` capability, which bypasses file read
-and directory search permission checks system-wide. Be clear-eyed about it:
-the service can then read any file root could read. What it buys over
-running as root is that it grants no write, execute, or other capability, so
-the client still cannot modify or delete anything outside what its own
-user, group, and supplementary groups allow. It is not a guarantee of
-access either: SELinux, AppArmor, or a filesystem that refuses the
-capability can still deny a read.
+Root mounts a read-only `bindfs` view of each path under a root-only
+directory, as a systemd mount unit with no network. Each view is tied to the
+filesystem under it: it is not made before a disk is mounted, and it goes away
+with the disk. With `scheduledBackup` a view is up only while a backup runs, so
+every run reads the paths as they are then, and the job fails if one of its
+views is missing. (`readAllFiles` needs `scheduledBackup`; evaluation fails
+without it.) The backup unit binds it over
+the real path in their own mount namespace, so the client sees `/srv/data`,
+owns everything in it, and can change none of it. The client itself never runs
+as root, and the real files are not touched. Only the units get the view, so a
+client run by hand sees normal permissions.
+
+**3. `user = "root"`** - the default, with `restrictRoot` on.
+
+The units run as uid 0 with `CAP_DAC_READ_SEARCH` as their only capability:
+they can read everything and write only `stateDir` and `writablePaths`. A
+sandbox closes what uid 0 keeps without capabilities: raw disks, `/proc/sys`, `/sys`,
+systemd and D-Bus sockets, and signals to other root processes. `sudo idrive` runs the client by hand under the same limits.
+`sudo idrive-unconfined` runs it with full root, for a restore the limits do
+not allow; it trusts every file in `stateDir`, which the confined client can
+write, so it is not for everyday use. Set `restrictRoot = false` only if the client has
+to write into a `writablePaths` directory owned by someone else.
+
+Every setup can read your files and send them to IDrive; that is the job. What
+differs is what a compromised client can do beyond that.
+
+### Scheduled backups
+
+`scheduledBackup.enable` adds a systemd timer. `backupPaths` becomes the backup
+set, and replaces whatever the client holds if either side changes. Each run
+checks every path with the same `-r` test the client uses, runs the job, and
+reads the log it leaves. The unit fails if the job failed, if no job ran, or if
+any path was left out, none of which the client's exit code shows. With the
+network down the client waits instead of failing, so `scheduledBackup.timeout`
+is what ends such a run.
+
+With the timer on, `idrive.service` is not run: the client's own scheduler
+would only be a second one. The client uploads what its own file list says
+has changed, and a scanner process keeps that list; with none running it
+uploads from the old list and still reports success. So each run starts the
+scanner itself and waits for it before backing up. A schedule made inside the
+client does nothing in this mode.
+
+A run also fails, and says why, when a backup path is a symlink (the client
+drops those from its set without an error; name the directory it points to),
+when a filesystem declared in `fileSystems` that holds a backup path is not
+mounted (or one below a backup path, unless it is `noauto`), and when the
+client leaves a file out. A mount that does not answer within 20 seconds
+(a network server gone) fails the run at once with `not answering: <mount>`,
+and nothing is backed up in that run. Backup paths nested in one another are fine: only
+the outer one goes into the client's set. `/` itself is not accepted.
+
+With a service user other than root, run the client by hand as that user
+(`sudo -u idrive idrive`); as root the command refuses.
 
 `createUser` defaults to true, so setting `user` to something other than
 `root` makes the module define that system account for you. Set it to false
@@ -428,39 +513,145 @@ if you manage the account yourself.
 
 ### Restore is the weak direction
 
-Reading is solvable. Writing back is not, and you should decide this before
-you need a restore rather than during one.
+The client stores file content and mtime, and nothing else. This was tested
+against the real service, running as root:
 
-Restored files are created by the service's uid, with the unit's umask. Two
-consequences:
+- A file or directory the restore creates comes back `0777 root:root`, in any
+  location. A `0600` file is world readable and writable until you fix it.
+- A file that already exists keeps its current mode and owner, so a restore
+  never repairs a mode that has changed.
+- Symlinks do not come back. Hardlinks come back as separate files.
+- Only files are stored. A directory with no file in it does not come back,
+  nor does one that held only symlinks. `idrive-restore-permissions` names
+  what it could not find; make those directories by hand with
+  `mkdir -m 777` (it only touches what is open like a restored file) and run
+  it again.
+- Only the last part of the path is kept: `/srv/data` restored to location `X`
+  lands in `X/data`. Its original location is therefore `/srv`, not `/`.
 
-- **Ownership.** They come back owned by the service user, not by whoever
-  owned them originally. Restoring the original ownership requires
-  `CAP_CHOWN` plus `CAP_FOWNER` to write into directories the service does
-  not own, and granting those amounts to rebuilding root. The capability
-  split stops buying you anything at that point.
-- **Modes.** systemd's default umask is `0022`, so a file that was `0600`
-  can come back `0644`, readable by anyone who can reach the restore
-  location. `services.idrive.umask` sets the unit's `UMask` if you want to
-  pin this; it defaults to null, meaning the module does not change
-  restore behavior on its own.
+**Experimental.** The permission record and its two tools
+(`idrive-save-permissions`, `idrive-restore-permissions`) have had less
+testing than the backup itself, and review keeps finding corner cases in
+them, mostly on machines where other users can write to the trees. The backup
+does not depend on them. Treat what they restore as a starting point to
+check, and prefer running the restore tool on a restored copy in the default
+location over running it on a tree in use.
 
-The practical recommendations:
+`services.idrive.permissionManifest` records what the client does not:
 
-- Run restores as root (`user = "root"`, the default) if you need ownership
-  and modes preserved.
-- Or restore to a staging directory the service user owns, then move the
-  files into place and fix ownership yourself, where you can see exactly
-  what you are changing.
-- Either way, do a test restore of a small path before you rely on this, and
-  check the resulting owner and mode. That is the only way to find out what
-  the client actually preserves in your setup.
+```nix
+services.idrive.permissionManifest = {
+  paths = [ "/srv/data" ];
+  schedule = "*-*-* 01:30:00"; # before your backup
+};
+```
 
-`supplementaryGroups`, `readAllFiles`, `umask`, and `createUser` apply to
+Each path gets `.idrive-perms.acl` and `.idrive-links` written inside it, so
+they are backed up with the directory, as long as the directory is in your
+backup set. After a restore:
+
+```
+sudo idrive-restore-permissions /var/lib/idrive/user_profile/root/<account>/Restore_Data/data
+```
+
+Then move the directory into place, for example with `cp -a`. Keep the restore
+in the default location until this has run: it is inside the `0700` state
+directory, so nobody else can reach the `0777` files in the meantime.
+
+The tool stops if the directory is not under one only root can enter, because
+a manifest another user could have edited can hand them any file when applied
+as root. `--force` overrides that, for a machine nobody else logs in to. With a
+non-root service user the state directory belongs to that user, so the default
+restore location never passes and `--force` is always needed there; the path
+is then `user_profile/<that user>/...`. It
+does not set setuid, setgid and sticky bits from the record unless given
+`--keep-special`, and lists the ones it did not set.
+
+It touches only what looks restored: owned by root and open to everyone
+(`0777`), as everything the client restores is. Anything else in the tree is
+left exactly as it is, and counted. So on a tree in use it puts right the
+files that were restored into it and nothing more; it does not reset the rest
+of the tree to the record. With a client that does not run as root, add
+`--restored-by <user>` so that user's `0777` files count as restored too.
+Copy restored files with `cp -a`, which keeps them looking restored; `cp -r`
+does not. Never use `--keep-special` on a tree that anyone but root can write
+to.
+
+Anything newer than the last record stays `0777`; the
+tool lists those paths and exits non-zero. Hardlinks are not rebuilt.
+
+After replacing a disk, stop `idrive-backup.timer` and
+`idrive-permission-manifest.timer` (a `nixos-rebuild switch` starts them
+again) before you mount the new, empty filesystem
+at a recorded path, and start them again once the restore and
+`idrive-restore-permissions` are done. An empty tree with no record in it is
+recorded as it is, and the next backup uploads that as the newest record. If
+that has happened, the record you need is an earlier version of
+`.idrive-perms.acl` in the account's version history ("Restore versions" in
+the client's menu). The guards below are there for when this order slips, and
+are not a substitute for it.
+
+The records follow the tree: once something is deleted, the next save drops
+its entries, and the next backup uploads those records. To bring back part of
+a tree that was deleted some time ago:
+
+1. Stop `idrive-backup.timer` and `idrive-permission-manifest.timer`.
+2. Restore the part to the default location. Only its last name is kept:
+   `/srv/data/projects/x` lands in `Restore_Data/x`.
+3. The record's paths start at the top of the tree, so rebuild that much of
+   the path around the part. For a tree `/srv/data`:
+   `mkdir -p Restore_Data/data/projects` and move `x` into it.
+4. From the account's version history ("Restore versions" in the client's
+   menu) fetch the versions of the tree's `.idrive-perms.acl` and
+   `.idrive-links` from before the deletion, and put both in
+   `Restore_Data/data`.
+5. Run `idrive-restore-permissions` on `Restore_Data/data`. It complains
+   about every recorded path that was not restored and exits 1 for that.
+   Check the part itself: its files must have their owners and modes, and
+   none of them may appear in the "still world writable" list. If they do,
+   the paths did not line up; do not go on.
+6. Copy the part into place with `cp -a`, then start the timers.
+
+The restored files are open to everyone until step 5 has run, which is why
+they stay in the default location until then. How many versions the service
+keeps is theirs to decide; do not wait long.
+
+Restore to the default location and copy into place afterwards, rather than
+restoring straight into a recorded directory. The record is rewritten on a
+schedule and before every scheduled backup, and files the client has just
+restored are `0777 root:root`. The save tool guards against recording that:
+
+- A tree whose own record is still world writable (restored, not yet applied)
+  is not recorded again, and `idrive-permission-manifest.service` fails until
+  `idrive-restore-permissions` has run on it.
+- A tree in which files have newly turned up as `0777` and owned by root (or
+  by the user the client runs as) is not
+  recorded either. The unit names them and fails. Run
+  `idrive-restore-permissions` on the tree if they were restored; if they are
+  meant to be that way, run `idrive-save-permissions --accept-open <tree>` once (with
+  `--owner user:group` as well when the client does not run as root; the
+  unit's message gives the whole command).
+- A tree with nothing left in it but its record (emptied by mistake) is not
+  recorded: the unit fails and the old record stays. If it is meant to be
+  empty, run `idrive-save-permissions --accept-empty <tree>` once (with
+  `--owner user:group` as above).
+- A tree on a declared filesystem that is not mounted, or with one inside it
+  that is not mounted, is skipped and its old record kept (a `noauto`
+  filesystem inside a tree is not counted: it is one that comes and goes). The journal says
+  so; the unit does not fail for it.
+
+`idrive-restore-permissions` refuses a tree that holds hard-linked files,
+since a tree the client restored never does. On a tree in use where they
+belong, pass `--allow-hard-links`.
+
+Do a test restore of a small path before you rely on any of this.
+
+`supplementaryGroups`, `readAllFiles`, `umask`, `createUser` and `restrictRoot` apply to
 `backend = "native"` only. The containerized client runs as the image's own
-root user, which the module cannot substitute, and setting any of them
+root user, which the module cannot substitute, and setting one of them
 alongside `backend = "container"` fails evaluation rather than doing nothing
-quietly.
+quietly. `createUser` and `restrictRoot` are the exceptions: they are ignored
+there.
 
 ## Migration from the old Docker image
 
@@ -533,23 +724,82 @@ existing install.
 ## Versions
 
 `idrive-client` (the default, `idrive.packages.<system>.idrive-client`) is
-version 3.14.0.
+the newest version pinned in `nix/sources.json`.
 
-Version 3.8.0 is also available as `idrive.packages.<system>.idrive-client_3_8_0`,
-but only for `x86_64-linux`. The vendor no longer distributes a 3.8.0
-installer at any URL. It does still exist, though, bundled inside the
-published `ghcr.io/snorre-k/idrive-docker:3.8.0` image: that image carries
-the vendor's own installer alongside the installed tree. This build
-recovers that installer and feeds it through exactly the same derivation
-the current version uses, so the two packages differ only in which
-installer they were built from. The image it comes from was published for
-`x86_64-linux` only and no ARM result has ever been built or run from it,
-so this package does not claim `aarch64-linux`.
+### The vendor only serves the newest installer
+
+Each pin in `nix/sources.json` is a download URL and the hash of what it
+returned on the day it was pinned. The vendor's URL does not keep serving
+that file: whatever `?ctag=` it carries, it returns the newest release. Once
+a new version is out, every older pin fails to download with a hash mismatch.
+A machine that already has the installer in its Nix store keeps building;
+a fresh machine, or one that has collected garbage since, does not.
+
+`nix/update.sh` adds a pin for the current release. That is the fix when you
+want the new version. To keep building a version the vendor has stopped
+serving, there are two ways.
+
+**Keep your own copy of the installer and give it to Nix.** Save it while it
+can still be fetched:
+
+```
+cp "$(nix build --no-link --print-out-paths .#idrive-client.src)" idriveforlinux-3.17.1.bin
+```
+
+On a machine that cannot fetch it, add that copy to the store under the name
+and hash the pin expects. The name is the last part of the pinned URL,
+`?ctag=` included:
+
+```
+nix-prefetch-url --type sha256 \
+  --name 'idriveforlinux.bin?ctag=11192026' \
+  file://$PWD/idriveforlinux-3.17.1.bin
+```
+
+It prints the store path and the hash; the build then finds the file and
+does not go to the network. This lasts until the store path is garbage
+collected. To not depend on that, build from the file directly:
+
+```nix
+services.idrive.package = pkgs.idrive-client.override {
+  version = "3.17.1";
+  installer = /path/to/idriveforlinux-3.17.1.bin;
+};
+```
+
+The file is copied into the store as it is, with no hash check, so check it
+yourself against the pin first (`nix hash file --sri --type sha256 <file>`).
+A path like this one needs `--impure` in a flake unless the file is inside
+the flake's own tree.
+
+**Host the installers yourself and point the pins there.** Put each
+installer at a URL that will keep returning the same bytes (a file server of
+your own, an object store bucket, release assets of a repository you
+control), one file per version, and change that version's `url` in
+`nix/sources.json` to it. Leave `hash` as it is: it is the hash of the file,
+wherever the file is served from, and a wrong upload fails the build
+rather than being used.
+
+```json
+"3.17.1": {
+  "url": "https://files.example.org/idrive/idriveforlinux-3.17.1.bin",
+  "hash": "sha256-UnLzpvBGd515XBJUHZ5hMBEWjlyxNgOT/Uu+yrKQV0Y="
+}
+```
+
+After `nix/update.sh` has pinned a new release, upload that installer and
+change its `url` the same way, before the vendor replaces it again. Check
+the vendor's terms before making the files reachable by anyone but you.
+
+3.8.0 and older are not supported. In testing against a real account 3.8.0
+could log in and back up, but every restore failed with `PROTOCOL VERSION
+MISMATCH`, even for a file it had just uploaded. 3.9.0 is the oldest version
+that completed a backup and restore.
 
 ## aarch64 support is built but not hardware-verified
 
-This flake builds `idrive-client` (3.14.0) for `aarch64-linux`, and CI
-builds the package and the OCI image on a native ARM runner on every push.
+This flake builds `idrive-client` for `aarch64-linux`, and CI builds the OCI
+image on a native ARM runner for pull requests and pushes to `main`.
 The checks are a different matter: `nix flake check` only evaluates the
 checks for the system it runs on ("omitted these incompatible systems:
 aarch64-linux" on any other), and CI runs it on `x86_64-linux` only, so no
@@ -582,20 +832,16 @@ grew to 200 GB in upstream issue #26's runaway-disk reports. Keep an eye on
 disk usage under `services.idrive.stateDir` (or the container's mapped
 volume); this module cannot cap or redirect that growth for you.
 
-## Publishing to Docker Hub (fork operators only)
+## No published image
 
-CI publishes the OCI image to both GHCR and Docker Hub. GHCR needs no extra
-setup: it authenticates with the repository's own `GITHUB_TOKEN`. Docker Hub
-publishing needs a repository **variable** (not a secret) named
-`DOCKERHUB_USERNAME`, plus the usual Docker Hub access token secret, set on
-your fork. It is a variable rather than a secret deliberately, since it is
-not sensitive and this keeps it unmasked in workflow logs for easier
-debugging. If you fork this repository and do not set that variable, GHCR
-publishing still works; Docker Hub publishing will not.
+This flake is for personal use and CI pushes nothing to a registry: the image
+contains IDrive's proprietary client. Each machine builds it locally from
+IDrive's own download, and the container backend loads it through
+`container.imageFile`, so no registry is involved.
 
 ## What CI does not test
 
-The flake's checks, including three NixOS VM tests, cover packaging,
+The flake's checks, including eight NixOS VM tests, cover packaging,
 wrapping, the prepare script, the native service, the container backend,
 and the image build. They do not and cannot cover real backup or restore
 against iDrive's own servers, since that requires a live iDrive account and

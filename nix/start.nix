@@ -1,4 +1,4 @@
-{ lib, writeShellApplication, coreutils, tzdata, idrive-client }:
+{ lib, writeShellApplication, coreutils, diffutils, util-linux, python3, tzdata, idrive-client }:
 
 let
   # Name of the writable application directory mkPrepare builds inside
@@ -19,7 +19,7 @@ rec {
   mkPrepareWith = { stateExpr, timeZone }:
     writeShellApplication {
       name = "idrive-prepare";
-      runtimeInputs = [ coreutils ];
+      runtimeInputs = [ coreutils diffutils util-linux ];
       text = ''
         set -euo pipefail
 
@@ -31,6 +31,18 @@ rec {
         pkgstamp="$state/.idrive-package"
 
         mkdir -p "$state" "$app"
+
+        # One at a time. Units and a client run by hand all come through
+        # here, and two of them replacing the same tree at once leave it
+        # half made. The lock is on the directory itself, so there is no
+        # lock file to plant something at.
+        exec 9< "$state"
+        flock -w 900 9 || {
+          echo "idrive: $state stayed locked by another start of the client for 15 minutes, giving up" >&2
+          exit 1
+        }
+        rm -rf "$app/Idrivelib/dependencies"/.python.new.* "$app/Idrivelib/dependencies"/.python.old.* \
+          "$state"/.staging.* "$app"/.idrive.[0-9]* "$app"/.serviceLocation.[0-9]*
 
         # The vendor tree ships content (idevsutil binaries) inside the same
         # directory that holds mutable state (user_profile, cache,
@@ -50,16 +62,36 @@ rec {
         # written, separately and unconditionally, because it is the
         # human-readable record of what is staged (and what the module's
         # own tests look for); it is just not what decides the sync.
+        #
+        # And compared by content on every run, so that a copy damaged or
+        # changed since is put back. This is upkeep, not a defence: whoever
+        # can write the state directory can change these again a moment
+        # later. What keeps a confined client from handing code to an
+        # unconfined one is that the command on PATH is the confined one.
+        if [ -d "$shipped" ]; then
+          for f in "$shipped"/idevsutil*; do
+            [ -e "$f" ] || continue
+            staged="$state/$(basename "$f")"
+            if [ -L "$staged" ] || ! cmp -s "$f" "$staged"; then
+              install -m 0755 "$f" "$state/.staging.$$"
+              mv -fT "$state/.staging.$$" "$staged"
+            fi
+          done
+        fi
         if [ ! -f "$pkgstamp" ] || [ "$(cat "$pkgstamp")" != "${idrive-client}" ]; then
-          if [ -d "$shipped" ]; then
-            for f in "$shipped"/idevsutil*; do
-              [ -e "$f" ] || continue
-              install -m 0755 "$f" "$state/$(basename "$f")"
-            done
-          fi
           printf '%s\n' "${idrive-client}" > "$pkgstamp"
         fi
         printf '%s\n' "${idrive-client.version}" > "$stamp"
+
+        # The client refuses every job with "Version mismatch detected" when
+        # this file differs from its own version, and scheduled jobs then
+        # stop without so much as a log entry. Its updater normally rewrites
+        # it, and that updater is blocked here, so a pin bump has to do it.
+        # Only when the file exists: account setup creates it.
+        if [ -f "$state/cache/version" ] \
+          && [ "$(cat "$state/cache/version")" != "${idrive-client.version}" ]; then
+          printf '%s' "${idrive-client.version}" > "$state/cache/version"
+        fi
 
         # The client resolves its own installation directory from $0:
         # "loadAppPath { my $absFile = getAbsPath($0); $appPath =
@@ -157,22 +189,35 @@ rec {
           ln -sfn "$f" "$app/Idrivelib/dependencies/$(basename "$f")"
         done
 
-        if [ ! -e "$app/Idrivelib/dependencies/python/.idrive-package" ] \
-          || [ "$(cat "$app/Idrivelib/dependencies/python/.idrive-package")" != "${idrive-client}" ]; then
-          rm -rf "$app/Idrivelib/dependencies/python"
-          cp -a "$appsrc/Idrivelib/dependencies/python" "$app/Idrivelib/dependencies/python"
-          chmod -R u+w "$app/Idrivelib/dependencies/python"
-          printf '%s\n' "${idrive-client}" > "$app/Idrivelib/dependencies/python/.idrive-package"
+        # Compared by content each time, as the transfer programs above.
+        # The new copy is made beside the old and swapped
+        # in, since another unit may be running from the old one.
+        deps="$app/Idrivelib/dependencies"
+        if [ -L "$deps/python" ] \
+          || ! diff -rq --no-dereference "$appsrc/Idrivelib/dependencies/python" "$deps/python" >/dev/null 2>&1; then
+          rm -rf "$deps/.python.new.$$" "$deps/.python.old.$$"
+          cp -a "$appsrc/Idrivelib/dependencies/python" "$deps/.python.new.$$"
+          chmod -R u+w "$deps/.python.new.$$"
+          if [ -e "$deps/python" ] || [ -L "$deps/python" ]; then mv -T "$deps/python" "$deps/.python.old.$$"; fi
+          mv -T "$deps/.python.new.$$" "$deps/python"
+          rm -rf "$deps/.python.old.$$"
         fi
 
         shopt -u dotglob nullglob
 
-        # Removed first: the store copy is mode 0555, so a plain overwrite
-        # of a previous run's copy would fail for a non-root caller.
-        rm -f "$app/idrive"
-        install -m 0755 "$appsrc/idrive" "$app/idrive"
+        # Renamed into place, and only when it differs: other units run this
+        # same step, and one of them may be starting the file right now.
+        if [ -L "$app/idrive" ] || ! cmp -s "$appsrc/idrive" "$app/idrive"; then
+          install -m 0755 "$appsrc/idrive" "$app/.idrive.$$"
+          mv -fT "$app/.idrive.$$" "$app/idrive"
+        fi
         ln -sfn "$app/idrive" "$app/idrivecron"
-        printf '%s\n' "$state" > "$app/.serviceLocation"
+        # Only when it is wrong, and by rename: a client already running
+        # reads this, and must never find it empty.
+        if [ -L "$app/.serviceLocation" ] || [ "$(cat "$app/.serviceLocation" 2>/dev/null)" != "$state" ]; then
+          printf '%s\n' "$state" > "$app/.serviceLocation.$$"
+          mv -fT "$app/.serviceLocation.$$" "$app/.serviceLocation"
+        fi
 
         # The client expects this file to exist before it starts. Upstream
         # requires bind mount users to touch it by hand first.
@@ -222,19 +267,15 @@ rec {
 
   # First-run account setup, driven from a secret instead of a person.
   #
-  # The client has no non-interactive login: --login opens a menu, and
-  # --account-setting --auto-setup only skips the redraws, still reading
-  # every answer from standard input (getUserChoice is "$input = <STDIN>").
-  # So the answers are fed in order. The order was established by running
-  # setup and watching it: authentication method, then username. The
-  # password prompt follows, but only once the username validates against
-  # the server, so it cannot be observed without a real account.
+  # The client has no non-interactive login, and piped answers cannot work:
+  # its helper refuses a stdin that is not a terminal. ./setup-driver.py runs
+  # it on a pseudo-terminal instead and answers each prompt by its exact
+  # text, stopping at anything it does not recognise.
   #
-  # That is the honest limit of this: the leading answers are verified, the
-  # tail is not. Standard input is therefore closed after the three answers
-  # rather than padded with guesses, so an unexpected prompt reaches EOF and
-  # fails the run instead of silently accepting a wrong answer, and the
-  # result is checked afterwards rather than assumed.
+  # Verified against the real client up to and including the password
+  # prompt. Everything after a successful login was read from the client's
+  # source and has only run against the fake client in
+  # nix/tests/setup-driver.nix, because reaching it needs a real account.
   mkSetup = { stateExpr, launcher, launcherBin, username ? null, usernameFile ? null
             , passwordFile, encryptionKeyFile ? null }:
     writeShellApplication {
@@ -251,112 +292,17 @@ rec {
           exit 0
         fi
 
-        if [ ! -r ${passwordFile} ]; then
-          echo "idrive-setup: cannot read the password file ${passwordFile}" >&2
-          echo "idrive-setup: it must exist and be readable by this service" >&2
-          exit 1
-        fi
-
-        password=$(cat ${passwordFile})
-        password=''${password%%[[:space:]]}
-        if [ -z "$password" ]; then
-          echo "idrive-setup: ${passwordFile} is empty" >&2
-          exit 1
-        fi
-
-        ${lib.optionalString (usernameFile != null) ''
-          # Read at runtime rather than baked into this script, so the
-          # account name never lands in the world-readable Nix store.
-          if [ ! -r ${usernameFile} ]; then
-            echo "idrive-setup: cannot read the username file ${usernameFile}" >&2
-            echo "idrive-setup: it must exist and be readable by this service" >&2
-            exit 1
-          fi
-          username=$(cat ${usernameFile})
-          username=''${username%%[[:space:]]}
-          if [ -z "$username" ]; then
-            echo "idrive-setup: ${usernameFile} is empty" >&2
-            exit 1
-          fi
-        ''}${lib.optionalString (usernameFile == null) ''
-          username=${lib.escapeShellArg username}
-        ''}
-
-        # Once the account authenticates, the client asks how backups are
-        # encrypted:
-        #
-        #   my @options = ('default_encryption_key','private_encryption_key');
-        #   $configType = getUserMenuChoice(scalar(@options));
-        #   if ($configType == 2) {
-        #     $encKey        = getAndValidate(['set_your_encryption_key' ...
-        #     $confirmEncKey = getAndValidate(['confirm_your_encryption_key' ...
-        #
-        # So every account needs an answer here, not only private-key ones:
-        # 1 accepts IDrive's own key, 2 takes a key of your own and then asks
-        # for it twice, and the client rejects the pair if they differ.
-        ${lib.optionalString (encryptionKeyFile != null) ''
-          if [ ! -r ${encryptionKeyFile} ]; then
-            echo "idrive-setup: cannot read the encryption key file ${encryptionKeyFile}" >&2
-            exit 1
-          fi
-          enckey=$(cat ${encryptionKeyFile})
-          enckey=''${enckey%%[[:space:]]}
-          if [ -z "$enckey" ]; then
-            echo "idrive-setup: ${encryptionKeyFile} is empty" >&2
-            exit 1
-          fi
-          case "$enckey" in
-            *[[:space:]]*)
-              # The client refuses these itself ("Encryption key cannot
-              # contain blank space"), well after the password has been
-              # sent. Catching it here fails before anything is transmitted.
-              echo "idrive-setup: the encryption key contains whitespace," \
-                "which IDrive does not accept" >&2
-              exit 1
-              ;;
-          esac
-          encanswers=$(printf '2\n%s\n%s\n' "$enckey" "$enckey")
-        ''}${lib.optionalString (encryptionKeyFile == null) ''
-          encanswers=$(printf '1\n')
-        ''}
-
-        # 1 selects "Login using IDrive credentials"; the alternative is SSO,
-        # which this cannot drive because it continues in a browser.
-        out=$(printf '1\n%s\n%s\n%s\n' "$username" "$password" "$encanswers" \
-          | timeout 300 "${launcher}/bin/${launcherBin}" --account-setting --auto-setup 2>&1 || true)
-
-        # Never let a secret reach a log, whatever the client printed.
-        out=''${out//"$password"/[redacted]}
-        ${lib.optionalString (encryptionKeyFile != null) ''
-          out=''${out//"$enckey"/[redacted]}
-        ''}
-
-        if printf '%s' "$out" | grep -q '_helpers__servicepath'; then
-          echo "idrive-setup: the vendored Python helper could not resolve its" >&2
-          echo "service path, so no login can succeed. This is a packaging" >&2
-          echo "fault, not a credential problem." >&2
-          printf '%s\n' "$out" >&2
-          exit 1
-        fi
-
-        if printf '%s' "$out" | grep -qiE 'failed to authenticate|invalid username or password'; then
-          echo "idrive-setup: IDrive rejected the credentials for $username" >&2
-          printf '%s\n' "$out" >&2
-          exit 1
-        fi
-
-        # Only the client writes under user_profile, so its absence means
-        # setup did not get far enough to register anything, whatever the
-        # output looked like.
-        if [ ! -d "$state/user_profile" ] || [ -z "$(ls -A "$state/user_profile" 2>/dev/null)" ]; then
-          echo "idrive-setup: setup finished without creating a profile." >&2
-          echo "The prompt sequence may have changed in this client version." >&2
-          printf '%s\n' "$out" >&2
-          exit 1
-        fi
+        ${python3}/bin/python3 ${./setup-driver.py} \
+          --client ${launcher}/bin/${launcherBin} \
+          --state "$state" \
+          ${if usernameFile != null
+            then "--username-file ${lib.escapeShellArg (toString usernameFile)}"
+            else "--username ${lib.escapeShellArg username}"} \
+          --password-file ${lib.escapeShellArg (toString passwordFile)} \
+          ${lib.optionalString (encryptionKeyFile != null)
+            "--encryption-key-file ${lib.escapeShellArg (toString encryptionKeyFile)}"}
 
         printf '%s\n' "${idrive-client.version}" > "$stamp"
-        echo "idrive-setup: account linked" >&2
       '';
     };
 

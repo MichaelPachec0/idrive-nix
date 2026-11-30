@@ -16,6 +16,12 @@
 , procps
 , util-linux
 , unixtools
+, curl
+, findutils
+, gnugrep
+, gnused
+, nettools
+, which
 , runCommand
   # No hardcoded literal: update.sh only ever appends new keys to
   # sources.json, it never edits this file, so a literal default here would
@@ -30,13 +36,8 @@
     in
       lib.last (lib.sort (a: b: builtins.compareVersions a b < 0) versions))
   # The vendor installer to build from. Defaults to the download pinned in
-  # sources.json for `version`; nix/package-from-image.nix passes the 3.8.0
-  # installer it recovers from a published image layer instead, because
-  # that release is no longer downloadable from the vendor. Everything
-  # after this point - the marker scan, the nested-archive extraction, the
-  # evsbin pruning, the wrappers - is identical either way, which is the
-  # point of taking the installer as a parameter rather than maintaining a
-  # second derivation for the rollback build.
+  # sources.json for `version`. Passing one lets a release the vendor no
+  # longer serves build through this same derivation.
   #
   # Deliberately not named `src`: nixpkgs has a top-level `src` attribute
   # (a throwing alias for simple-revision-control), and callPackage fills
@@ -48,12 +49,12 @@
 
 let
   wrappers = import ./wrappers.nix {
-    inherit lib bash coreutils gnutar gzip procps util-linux unixtools runCommand;
+    inherit lib bash coreutils gnutar gzip procps util-linux unixtools runCommand
+      curl findutils gawk gnugrep gnused nettools which;
   };
   sources = lib.importJSON ./sources.json;
   # Forced only when no installer was passed in, so a caller supplying its
-  # own (the 3.8.0 rollback build) does not need a sources.json pin for a
-  # release that cannot be downloaded any more.
+  # own does not need a sources.json pin.
   source = sources.${version} or (throw
     "idrive-client: version ${version} is not pinned in nix/sources.json");
   installerSrc =

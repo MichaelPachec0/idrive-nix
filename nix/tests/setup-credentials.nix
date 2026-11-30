@@ -22,6 +22,7 @@ pkgs.testers.runNixOSTest {
     # README recommends for a secret manager.
     services.idrive = {
       enable = true;
+      acceptTerms = true;
       package = idrive-client;
       usernameFile = "/run/idrive-username";
       passwordFile = "/run/idrive-password";
@@ -33,20 +34,25 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     machine.wait_for_unit("multi-user.target")
 
-    # The credentials cannot be real, so setup must fail. What is asserted
-    # is that it fails the RIGHT way: reaching the server and being
-    # rejected, rather than hanging on an unanswered prompt or reporting
-    # success against a profile it never created.
+    # The credentials cannot be real and the VM has no network, so setup
+    # must fail. What is asserted is that it fails the RIGHT way: after the
+    # real client took the password on the terminal and tried to connect.
     machine.wait_until_fails("systemctl is-active idrive-setup.service")
     machine.succeed("systemctl is-failed idrive-setup.service")
 
     out = machine.succeed("journalctl -u idrive-setup.service --no-pager")
 
-    # The failure has to name the credentials, which only happens once the
-    # answers were accepted in the right order and the request reached
-    # IDrive. A prompt-order break would fail the profile check instead.
-    assert "IDrive rejected the credentials" in out, (
+    # The client only shows the password prompt on a terminal. Piped input
+    # gets Invalid_arguments from the helper at this point instead, so this
+    # is what proves the pseudo-terminal does its job.
+    assert "answering: password" in out, (
+        f"setup did not reach the client's password prompt: {out}"
+    )
+    assert "Failed to authenticate" in out, (
         f"setup did not get as far as an authentication attempt: {out}"
+    )
+    assert "Invalid_arguments" not in out, (
+        f"the helper refused the login as if stdin were not a terminal: {out}"
     )
 
     # The packaging fault this would otherwise mask must not be present.
@@ -55,7 +61,7 @@ pkgs.testers.runNixOSTest {
     )
 
     # The password must never reach the journal, whatever the client
-    # printed. This is the whole reason it goes in on standard input.
+    # printed.
     assert "NotARealPassword123" not in out, (
         "the password leaked into the journal"
     )
@@ -68,6 +74,18 @@ pkgs.testers.runNixOSTest {
     # idrive.service requires the setup unit, so a failed setup keeps it
     # from running rather than leaving it to exit cleanly and look fine.
     machine.fail("systemctl is-active idrive.service")
+
+    # This VM has no network, so setup must have marked itself for retry, and
+    # the retry path must really run it again without a reboot.
+    machine.succeed("test -e /var/lib/idrive/.setup-retry")
+    machine.succeed("systemctl is-active idrive-setup-retry.timer")
+    machine.succeed("systemctl start idrive-setup-retry.service")
+    machine.wait_until_succeeds(
+        "[ \"$(journalctl -u idrive-setup.service | grep -c 'answering: password')\" -ge 2 ]",
+        timeout=120,
+    )
+    machine.wait_until_fails("systemctl is-active idrive-setup.service")
+    machine.fail("test -e /var/lib/idrive/.setup-done")
 
     # The password file itself is untouched and still unreadable to others.
     machine.succeed("test -f /run/idrive-password")
@@ -92,10 +110,10 @@ pkgs.testers.runNixOSTest {
     )
 
 
-    # And it is genuinely read at runtime: the rejection names the account,
-    # which it could only have learned from the file.
-    assert "nobody@invalid.example" in out, (
-        f"the username file was not read: {out}"
-    )
+    # A username that comes from a file stays out of the journal as well.
+    # It was still read and typed: the client echoes the name it was given,
+    # and that echo is what got redacted.
+    assert "nobody@invalid.example" not in out, "the username leaked into the journal"
+    assert "[redacted]" in out, f"the username file was not read: {out}"
   '';
 }

@@ -50,15 +50,15 @@ runCommand "idrive-prepare-version-gate" { } ''
   }
   test -e "$synced" || { echo "idevsutil was not staged on first run"; exit 1; }
 
-  # Direction 1: same version again must NOT re-sync. An always-true (or
-  # inverted, or always-false-that-happens-to-match-once) gate would still
-  # restore the staged file from the store here and wipe the corruption.
+  # Direction 1: a staged program that differs from the package is put
+  # back even with nothing else changed. It is code in a directory the
+  # confined client can write.
   echo "CORRUPT-SAME-VERSION" > "$synced"
   "${prepareV1}/bin/idrive-prepare"
-  grep -q CORRUPT-SAME-VERSION "$synced" || {
-    echo "same-version run re-synced when the gate should have skipped it"
+  if grep -q CORRUPT-SAME-VERSION "$synced"; then
+    echo "a changed staged program was left in place"
     exit 1
-  }
+  fi
   test "$(cat /tmp/idrive-state-version-gate/.idrive-version)" = "9.9.1-test" || {
     echo "stamp changed on a same-version run"; exit 1;
   }
@@ -84,6 +84,7 @@ runCommand "idrive-prepare-version-gate" { } ''
   # Direction 2: a changed version MUST re-sync, overwriting the corruption
   # left above, and advance the stamp. An always-false gate would leave the
   # corruption in place and never move the stamp past 9.9.1-test.
+  echo "CORRUPT-SAME-VERSION" > "$synced"
   "${prepareV2}/bin/idrive-prepare"
   if grep -q CORRUPT-SAME-VERSION "$synced"; then
     echo "version-changed run did not re-sync; corruption survived"
