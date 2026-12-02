@@ -14,5 +14,9 @@
   "3.17.1": {
     "url": "https://www.idrivedownloads.com/downloads/linux/linux-bin/idriveforlinux.bin?ctag=11192026",
     "hash": "sha256-UnLzpvBGd515XBJUHZ5hMBEWjlyxNgOT/Uu+yrKQV0Y="
+  },
+  "3.17.2": {
+    "url": "https://www.idrivedownloads.com/downloads/linux/linux-bin/idriveforlinux.bin?ctag=12012026",
+    "hash": "sha256-2ntVI6bwdzcx5FLZpE5QPzMIfV1KcSU7dSMeoqsrNRo="
   }
 }
